@@ -1,4 +1,5 @@
-import type { Plugin, PluginModule } from "@opencode-ai/plugin"
+import { Plugin } from "@opencode/plugin"
+import type { Plugin as V1Plugin, PluginModule } from "@opencode-ai/plugin"
 import { isAuthExpiring, refreshAuthWithLock } from "./auth-refresh.ts"
 import { isOAuthAuth, readAuth, type OAuthAuth } from "./auth-store.ts"
 import { API_BASE_URL, PROVIDER_ID } from "./constants.ts"
@@ -11,15 +12,7 @@ import {
   type KimiHookInput,
 } from "./kimi-request.ts"
 import { type KimiModelInfo, listModels, pollDeviceToken, startDeviceAuth } from "./oauth.ts"
-
-// IMPORTANT: this module must have exactly ONE export — the default
-// PluginModule object. opencode's plugin loader detects the v1 format
-// ({ id, server }) via readV1Plugin *before* falling back to
-// getLegacyPlugins — which iterates every export and throws "Plugin export
-// is not a function" on any non-callable value. The v1 path is more
-// reliable on Windows where Bun standalone dynamic imports can produce
-// module namespace objects with unexpected non-function metadata.
-// Keep constants in constants.ts and import them here.
+import { setupV2 } from "./server-v2.ts"
 
 // Every model `/coding/v1/models` reports for this account, keyed by wire id.
 // opencode model keys ARE wire ids, so no id translation happens anywhere.
@@ -291,7 +284,7 @@ function buildConfigBlock(models: KimiModelInfo[]) {
  *                  forward-compat if opencode fixes its current
  *                  openai-compatible providerOptions namespace mismatch.
  */
-const plugin: Plugin = async ({ client }) => {
+const server: V1Plugin = async ({ client }) => {
   // --- helpers ---------------------------------------------------------------
 
   let cachedDiscovery: ModelDiscovery = new Map()
@@ -572,10 +565,8 @@ const plugin: Plugin = async ({ client }) => {
   }
 }
 
-// v1 PluginModule format — bypasses getLegacyPlugins entirely.
-// For npm-sourced plugins, id is optional (falls back to package.json name),
-// but we set it explicitly for clarity.
+// Both loaders detect this default object before inspecting legacy exports.
 export default {
-  id: "opencode-kimi-full",
-  server: plugin,
-} satisfies PluginModule
+  ...Plugin.define({ id: "opencode-kimi-full", setup: setupV2 }),
+  server,
+} satisfies Plugin.Plugin & PluginModule

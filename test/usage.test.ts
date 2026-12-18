@@ -51,3 +51,9 @@ test("parseUsagePayload preserves immediate reset hints", () => {
 
   expect(rows[0]?.resetHint).toBe("reset now")
 })
+
+test("parseUsagePayload omits an unknown reset from the RPC response", () => {
+  const [row] = parseUsagePayload({ usage: { limit: 100, used: 15 } })
+  expect(row).toBeDefined()
+  expect(row).not.toHaveProperty("resetHint")
+})
