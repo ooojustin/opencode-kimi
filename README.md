@@ -5,7 +5,7 @@ An [opencode](https://opencode.ai) plugin that makes the Kimi Code path in openc
 Compared with stock opencode Kimi setups, this plugin:
 
 - uses the official Kimi device-flow OAuth against `https://auth.kimi.com`
-- talks to `https://api.kimi.com/coding/v1` through `@ai-sdk/openai-compatible`
+- talks to `https://api.kimi.com/coding/v1` through the OpenAI-compatible transport for each OpenCode version
 - sends the same `User-Agent` / `X-Msh-*` fingerprint headers as `kimi-cli`
 - reuses `~/.kimi/device_id` for `X-Msh-Device-Id`
 - adds `prompt_cache_key`, `thinking`, and `reasoning_effort` for `kimi-for-coding` requests
@@ -17,7 +17,21 @@ Contributor and agent documentation lives in [`AGENTS.md`](./AGENTS.md).
 
 ---
 
-### Quick Start
+### OpenCode 2.x
+
+Register the package with the `plugins` key. For a local checkout, run `bun install --frozen-lockfile` there and use its directory in `plugins`.
+
+```json
+{
+  "plugins": ["opencode-kimi-full"]
+}
+```
+
+Run `opencode auth login kimi-code` and approve the device code. Select an entitled model under `kimi-code`; the plugin populates the catalog from the account. OpenCode 2.x stores credentials in SQLite and imports supported 1.x credentials on migration. `/kimi:usage` queries the connected OpenCode server, including remote attachments with the TUI plugin installed on the client.
+
+The native OpenCode 2.x transport sends `max_completion_tokens` for chat output limits. Moonshot's OAuth platform defaults to the coding endpoint, and its Kimi provider serializes `max_completion_tokens`. Use model `limit.output` to set a cap in 2.x. OpenCode defaults to 32,000 when the catalog supplies none and can lower it to fit the remaining context. The field was checked against upstream source and an isolated OpenCode 2.2.6 request fixture. Live acceptance of specific caps remains unverified. [OAuth endpoint](https://github.com/MoonshotAI/kimi-cli/blob/4a550effdfcb29a25a5d325bf935296cc50cd417/src/kimi_cli/auth/platforms.py#L53-L56), [Kimi request serializer](https://github.com/MoonshotAI/kimi-cli/blob/4a550effdfcb29a25a5d325bf935296cc50cd417/packages/kosong/src/kosong/chat_provider/kimi.py#L317-L323).
+
+### OpenCode 1.x quick start
 
 1. Install the plugin globally: `opencode plugin opencode-kimi-full --global`
 2. If you are testing a local checkout instead of the published package, install the checkout path instead: `opencode plugin /absolute/path/to/opencode-kimi-full --global`
@@ -27,7 +41,7 @@ Contributor and agent documentation lives in [`AGENTS.md`](./AGENTS.md).
 
 ### Requirements
 
-- `opencode` >= 1.4.6
+- OpenCode 1.x >= 1.4.6 or OpenCode 2.2.6
 - A Kimi account with an active **Kimi For Coding** subscription (the same plan that works with kimi-cli)
 
 ### Install
@@ -103,7 +117,7 @@ After the plugin is installed and login works, paste this provider entry into `~
 
 Declare one entry per model you want to use, keyed by its wire id. A Kimi subscription that includes K3 exposes `k3`, `k3-256k`, `kimi-for-coding`, and `kimi-for-coding-highspeed`; `opencode auth login` prints a ready-to-paste block covering every model your account is actually entitled to, so you do not have to guess the ids.
 
-opencode resolves `provider/model` against this config, so a model you don't declare here is not selectable even though the plugin discovers it. What the plugin does at runtime is fill in each declared model's context length, display name, and media capabilities from `/coding/v1/models`, and apply the right reasoning-effort rules per model: K3 accepts `low`/`high`/`max`, older models take the legacy `low`/`medium`/`high` ladder, and neither can have thinking turned off.
+opencode resolves `provider/model` against this config, so a model you don't declare here is not selectable even though the plugin discovers it. What the plugin does at runtime is fill in each declared model's context length, display name, and media capabilities from `/coding/v1/models`, and apply the right reasoning-effort rules per model: K3 accepts `low`/`high`/`max` and always thinks. Older models use the legacy `low`/`medium`/`high` ladder.
 
 This block does **not** register the auth provider by itself. What makes `opencode auth login -p kimi-code` work is the plugin being loaded via `opencode plugin ...` or the `plugin` array above.
 
@@ -172,7 +186,7 @@ The plugin also backfills these capabilities at runtime from `/coding/v1/models`
 
 </details>
 
-### Use
+### Use on OpenCode 1.x
 
 Select `kimi-code/k3` (or any other entitled model) in opencode.
 
@@ -188,7 +202,7 @@ These variants only affect Kimi's reasoning request fields. They do not switch m
 - `auto` leaves the decision to the server
 - `low` / `medium` / `high` ask for enabled thinking with the corresponding reasoning effort
 
-Effort levels `xhigh` and `max` are clamped to `high`, matching kimi-cli's behavior (Kimi's backend does not support higher tiers).
+For models using the legacy effort ladder, `xhigh` and `max` are clamped to `high`. Models that advertise `max` keep it.
 
 Every `kimi-for-coding` request also gets `prompt_cache_key` set to opencode's session id. That mirrors `kimi-cli`'s cache hint so follow-up turns in the same session can reuse Kimi's prompt cache.
 
@@ -221,34 +235,34 @@ Stock opencode can already talk to generic Moonshot and OpenAI-compatible endpoi
 <details>
 <summary><strong>Request fields in detail</strong></summary>
 
-| Field | Wire shape | Purpose |
-|---|---|---|
-| `prompt_cache_key` | top-level body, snake_case, set to opencode's `sessionID` | Opt-in, session-scoped cache key, mirroring kimi-cli. |
-| `thinking` + `reasoning_effort` | `thinking: { type: "enabled" \| "disabled" }` with sibling `reasoning_effort: "low" \| "medium" \| "high"` | Sent together, matching kimi-cli. `xhigh`/`max` clamped to `high`. |
-| Seven `X-Msh-*` headers + UA | `User-Agent`, `X-Msh-Platform`, `X-Msh-Version`, `X-Msh-Device-Name`, `X-Msh-Device-Model`, `X-Msh-Device-Id`, `X-Msh-Os-Version` | Matches kimi-cli's `_common_headers()` at the pinned `KIMI_CLI_VERSION`. |
-| `/coding/v1/models` discovery | `id`, `display_name`, `context_length`, `supports_image_in`, `supports_video_in` | Supplies the authoritative wire model slug plus runtime model metadata. |
-| `~/.kimi/device_id` | UUID persisted on disk, embedded in `X-Msh-Device-Id` | Sends the same `X-Msh-Device-Id` as a locally-installed kimi-cli. |
+| Field                           | Wire shape                                                                                                                        | Purpose                                                                  |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `prompt_cache_key`              | top-level body, snake_case, set to opencode's `sessionID`                                                                         | Opt-in, session-scoped cache key, mirroring kimi-cli.                    |
+| `thinking` + `reasoning_effort` | `thinking: { type: "enabled" \| "disabled" }` with sibling `reasoning_effort: "low" \| "medium" \| "high"`                        | Sent together, matching kimi-cli. `xhigh`/`max` clamped to `high`.       |
+| Seven `X-Msh-*` headers + UA    | `User-Agent`, `X-Msh-Platform`, `X-Msh-Version`, `X-Msh-Device-Name`, `X-Msh-Device-Model`, `X-Msh-Device-Id`, `X-Msh-Os-Version` | Matches kimi-cli's `_common_headers()` at the pinned `KIMI_CLI_VERSION`. |
+| `/coding/v1/models` discovery   | `id`, `display_name`, `context_length`, `supports_image_in`, `supports_video_in`                                                  | Supplies the authoritative wire model slug plus runtime model metadata.  |
+| `~/.kimi/device_id`             | UUID persisted on disk, embedded in `X-Msh-Device-Id`                                                                             | Sends the same `X-Msh-Device-Id` as a locally-installed kimi-cli.        |
 
-Effort-to-field mapping used by the plugin:
+Legacy effort-to-field mapping:
 
-| user effort | `reasoning_effort` | `thinking` |
-|---|---|---|
-| `auto` | *(omitted)* | *(omitted)* -- server picks dynamically |
-| `off` | *(omitted)* | `{ type: "disabled" }` |
-| `low` / `medium` / `high` | same string | `{ type: "enabled" }` |
-| `xhigh` / `max` | `"high"` (clamped) | `{ type: "enabled" }` |
+| user effort               | `reasoning_effort` | `thinking`                              |
+| ------------------------- | ------------------ | --------------------------------------- |
+| `auto`                    | _(omitted)_        | _(omitted)_ -- server picks dynamically |
+| `off`                     | _(omitted)_        | `{ type: "disabled" }`                  |
+| `low` / `medium` / `high` | same string        | `{ type: "enabled" }`                   |
+| `xhigh` / `max`           | `"high"` (clamped) | `{ type: "enabled" }`                   |
 
 </details>
 
 <details>
 <summary><strong>Files the plugin touches</strong></summary>
 
-| Path | Purpose |
-|---|---|
-| `~/.kimi/device_id` | Stable UUID used in `X-Msh-Device-Id`. Shared with kimi-cli. |
-| opencode auth store (`auth.json` in opencode's XDG data dir; on Linux typically `~/.local/share/opencode/auth.json`) | Token storage, managed by opencode through `client.auth.*`; the plugin also live-reads this entry to avoid stale workspace auth snapshots during refresh. |
+| Path                                                                                                                     | Purpose                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.kimi/device_id`                                                                                                      | Stable UUID used in `X-Msh-Device-Id`. Shared with kimi-cli.                                                                                              |
+| OpenCode 1.x auth store (`auth.json` in opencode's XDG data dir; on Linux typically `~/.local/share/opencode/auth.json`) | Token storage, managed by opencode through `client.auth.*`; the plugin also live-reads this entry to avoid stale workspace auth snapshots during refresh. |
 
-No other state is persisted. Credentials are never written to `~/.kimi/credentials/`; that path belongs to kimi-cli, and sharing it would cause refresh-token races between the two clients.
+OpenCode 2.x stores Kimi OAuth in the `credential` table in its SQLite database. OpenCode and kimi-cli own independent credential chains.
 
 </details>
 
