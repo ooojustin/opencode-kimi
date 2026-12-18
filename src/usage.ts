@@ -90,11 +90,12 @@ function toUsageRow(data: Record<string, unknown>, defaultLabel: string): UsageR
     used = limit - remaining
   }
   if (used === undefined && limit === undefined) return
+  const reset = resetHint(data)
   return {
     label: String(data.name ?? data.title ?? defaultLabel),
     used: used ?? 0,
     limit: limit ?? 0,
-    resetHint: resetHint(data),
+    ...(reset === undefined ? {} : { resetHint: reset }),
   }
 }
 

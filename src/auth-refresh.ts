@@ -9,6 +9,7 @@ import {
   writeAuthStoreEntry,
   type OAuthAuth,
 } from "./auth-store.ts"
+import { openSqliteCredentialStore } from "./auth-sqlite.ts"
 import { refreshToken } from "./oauth.ts"
 
 const REFRESH_LOCK_WAIT_MS = 15_000
@@ -100,9 +101,7 @@ async function removeStaleLock(lockDir: string, ownerFile: string) {
   return true
 }
 
-async function withRefreshLock<T>(work: () => Promise<T>) {
-  const authFile = await resolveAuthStorePath()
-  const lockDir = `${authFile}.${PROVIDER_ID}.refresh.lock`
+async function withRefreshLock<T>(lockDir: string, work: () => Promise<T>) {
   const ownerFile = path.join(lockDir, REFRESH_LOCK_OWNER_FILE)
   const ownerToken = crypto.randomUUID()
   await fs.mkdir(path.dirname(lockDir), { recursive: true })
@@ -142,22 +141,27 @@ async function withRefreshLock<T>(work: () => Promise<T>) {
   }
 }
 
+async function rotateAuth(auth: OAuthAuth): Promise<OAuthAuth> {
+  const tokens = await refreshToken(auth.refresh)
+  return {
+    type: "oauth",
+    refresh: tokens.refresh_token,
+    access: tokens.access_token,
+    expires: Date.now() + tokens.expires_in * 1000,
+  }
+}
+
 export async function refreshAuthWithLock(auth: OAuthAuth, options: RefreshOptions) {
   const force = options.force ?? false
-  return withRefreshLock(async () => {
+  const authFile = await resolveAuthStorePath()
+  return withRefreshLock(`${authFile}.${PROVIDER_ID}.refresh.lock`, async () => {
     const latest = await options.readLatest?.()
     const current = latest ?? auth
     if (latest && !sameAuth(latest, auth) && !force && !isAuthExpiring(latest)) return latest
     if (!force && !isAuthExpiring(current)) return current
 
     try {
-      const tokens = await refreshToken(current.refresh)
-      const next: OAuthAuth = {
-        type: "oauth",
-        refresh: tokens.refresh_token,
-        access: tokens.access_token,
-        expires: Date.now() + tokens.expires_in * 1000,
-      }
+      const next = await rotateAuth(current)
       await options.persist(next)
       return next
     } catch (error) {
@@ -168,11 +172,54 @@ export async function refreshAuthWithLock(auth: OAuthAuth, options: RefreshOptio
   })
 }
 
-export async function ensureFreshStoredAuth() {
-  const store = await readAuthStoreEntry()
-  if (!store) {
-    throw new Error(`Kimi is not authenticated. Run \`opencode auth login ${PROVIDER_ID}\` first.`)
+type SqliteCredentialStore = NonNullable<Awaited<ReturnType<typeof openSqliteCredentialStore>>>
+
+function missingAuth() {
+  return new Error(`Kimi is not authenticated. Run \`opencode auth login ${PROVIDER_ID}\` first.`)
+}
+
+async function refreshSqliteAuth(store: SqliteCredentialStore, id?: string, rejectedAccess?: string): Promise<OAuthAuth> {
+  const selected = store.read(id)
+  if (!selected) throw missingAuth()
+  const needsRefresh = (auth: OAuthAuth) => isAuthExpiring(auth) || auth.access === rejectedAccess
+  if (!needsRefresh(selected.auth)) return selected.auth
+
+  return withRefreshLock(store.lockPath(selected.id), async () => {
+    const current = store.read(selected.id)?.auth
+    if (!current) throw missingAuth()
+    if (!needsRefresh(current)) return current
+
+    let next: OAuthAuth
+    try {
+      next = await rotateAuth(current)
+    } catch (error) {
+      const newest = store.read(selected.id)?.auth
+      if (newest && !sameAuth(newest, current)) return newest
+      throw withInvalidGrantHint(error)
+    }
+
+    if (store.rotate(selected.id, current, next)) return next
+    const newest = store.read(selected.id)?.auth
+    if (!newest) throw missingAuth()
+    return newest
+  })
+}
+
+export async function ensureFreshSqliteAuth(credentialID: string, rejectedAccess?: string): Promise<OAuthAuth> {
+  const store = await openSqliteCredentialStore()
+  if (!store) throw missingAuth()
+  return refreshSqliteAuth(store, credentialID, rejectedAccess)
+}
+
+export async function ensureFreshStoredAuth(generation?: "v1" | "v2"): Promise<OAuthAuth> {
+  if (generation !== "v1") {
+    const sqlite = await openSqliteCredentialStore()
+    if (sqlite) return refreshSqliteAuth(sqlite)
+    if (generation === "v2") throw missingAuth()
   }
+
+  const store = await readAuthStoreEntry()
+  if (!store) throw missingAuth()
   if (!isAuthExpiring(store.entry)) return store.entry
 
   return refreshAuthWithLock(store.entry, {

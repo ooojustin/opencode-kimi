@@ -11,8 +11,8 @@ import * as mod from "../src/index.ts"
 // produce module namespaces with extra non-function metadata.
 //
 // This test ensures the module exports exactly one default PluginModule
-// object with a callable `server` and no named exports.
-test("src/index.ts exports exactly one default PluginModule object", () => {
+// object with both callable loader entrypoints and no named exports.
+test("src/index.ts exposes V1 server and V2 setup on a single default object", () => {
   const keys = Object.keys(mod)
   expect(keys).toEqual(["default"])
   const plugin = (mod as { default: unknown }).default
@@ -20,7 +20,8 @@ test("src/index.ts exports exactly one default PluginModule object", () => {
   expect(plugin).not.toBeNull()
   const obj = plugin as Record<string, unknown>
   expect(typeof obj.server).toBe("function")
-  expect("id" in obj).toBe(true)
+  expect(typeof obj.setup).toBe("function")
+  expect(obj.id).toBe("opencode-kimi-full")
 })
 
 test("package exposes a separate TUI entrypoint", () => {

@@ -29,6 +29,8 @@ export const API_BASE_URL = "https://api.kimi.com/coding/v1"
 // would surface two auth methods under one `opencode auth login` entry and
 // silently route users onto the wrong integration path. See AGENTS.md rule 7.
 export const PROVIDER_ID = "kimi-code"
+// OpenCode 2 imports V1 kimi-code credentials under this method ID.
+export const KIMI_OAUTH_METHOD_ID = "oauth"
 
 // Refresh a bit before the server-reported expiry so we never race it.
 export const REFRESH_SAFETY_WINDOW_MS = 60_000

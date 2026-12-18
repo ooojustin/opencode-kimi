@@ -1,7 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import type { JSX } from "@opentui/solid"
 import type { TuiPlugin, TuiPluginApi, TuiPluginModule } from "@opencode-ai/plugin/tui"
+import { Plugin } from "@opencode/plugin/tui"
 import { ensureFreshStoredAuth } from "./auth-refresh.ts"
+import { decodeUsageRows, UsageRpc } from "./usage-rpc.ts"
 import { fetchUsage, parseUsagePayload, type UsageRow } from "./usage.ts"
 
 type UsageViewRow = UsageRow & {
@@ -11,6 +13,21 @@ type UsageViewRow = UsageRow & {
 }
 
 const BAR_WIDTH = 56
+const COMMAND = {
+  id: "kimi.usage",
+  title: "Kimi usage",
+  description: "Show Kimi Code subscription usage",
+  slash: { name: "kimi:usage" },
+}
+
+type UsagePalette = Pick<TuiPluginApi["theme"]["current"], "text" | "textMuted" | "error" | "warning" | "primary">
+
+type UsageDialogApi = {
+  palette: () => UsagePalette
+  show: (render: () => JSX.Element, onClose: () => void) => void
+  clear: () => void
+  toastError: (message: string) => void
+}
 
 function usageViewRow(row: UsageRow): UsageViewRow {
   if (row.limit <= 0) {
@@ -26,10 +43,10 @@ function usageViewRow(row: UsageRow): UsageViewRow {
   }
 }
 
-function usageTone(api: TuiPluginApi, row: UsageViewRow) {
-  if (row.ratio <= 0.1) return api.theme.current.error
-  if (row.ratio <= 0.3) return api.theme.current.warning
-  return api.theme.current.primary
+function usageTone(theme: UsagePalette, row: UsageViewRow) {
+  if (row.ratio <= 0.1) return theme.error
+  if (row.ratio <= 0.3) return theme.warning
+  return theme.primary
 }
 
 function usageBar(row: UsageViewRow) {
@@ -40,7 +57,7 @@ function usageBar(row: UsageViewRow) {
   }
 }
 
-function UsageLoadingRow(props: { label: string; theme: TuiPluginApi["theme"]["current"] }): JSX.Element {
+function UsageLoadingRow(props: { label: string; theme: UsagePalette }): JSX.Element {
   return (
     <box gap={0} width="100%">
       <text fg={props.theme.text}>{props.label}</text>
@@ -56,10 +73,10 @@ function UsageLoadingRow(props: { label: string; theme: TuiPluginApi["theme"]["c
   )
 }
 
-function UsageDialog(props: { api: TuiPluginApi; rows?: UsageRow[]; loading?: boolean }): JSX.Element {
+function UsageDialog(props: { api: UsageDialogApi; rows?: UsageRow[]; loading?: boolean }): JSX.Element {
   const rows = (props.rows ?? []).map(usageViewRow)
-  const close = () => props.api.ui.dialog.clear()
-  const theme = props.api.theme.current
+  const close = () => props.api.clear()
+  const theme = props.api.palette()
 
   return (
     <box paddingLeft={2} paddingRight={2} gap={1}>
@@ -84,7 +101,7 @@ function UsageDialog(props: { api: TuiPluginApi; rows?: UsageRow[]; loading?: bo
       ) : (
         <box gap={1} paddingBottom={1}>
           {rows.map((row) => {
-            const tone = usageTone(props.api, row)
+            const tone = usageTone(theme, row)
             const bar = usageBar(row)
             return (
               <box gap={0} width="100%">
@@ -110,54 +127,107 @@ function UsageDialog(props: { api: TuiPluginApi; rows?: UsageRow[]; loading?: bo
   )
 }
 
-const tui: TuiPlugin = async (api) => {
-  let usageRequestId = 0
+function usageError(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (
+    error &&
+    typeof error === "object" &&
+    "type" in error &&
+    error.type === "unavailable" &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    return error.message
+  }
+  return "Failed to fetch Kimi usage."
+}
 
+function usageCommand(api: UsageDialogApi, load: (signal: AbortSignal) => Promise<UsageRow[]>) {
+  let active: AbortController | undefined
+
+  const dispose = () => active?.abort()
+  const run = async () => {
+    dispose()
+    const request = new AbortController()
+    active = request
+    let replacing = false
+    const onClose = () => {
+      if (!replacing) request.abort()
+    }
+    api.show(() => <UsageDialog api={api} loading />, onClose)
+    try {
+      const rows = await load(request.signal)
+      if (request.signal.aborted) return
+      replacing = true
+      api.show(() => <UsageDialog api={api} rows={rows} />, onClose)
+    } catch (error) {
+      if (request.signal.aborted) return
+      api.clear()
+      api.toastError(usageError(error))
+    } finally {
+      replacing = false
+      if (active === request) active = undefined
+    }
+  }
+  return { run, dispose }
+}
+
+const tui: TuiPlugin = async (api) => {
+  const command = usageCommand(
+    {
+      palette: () => api.theme.current,
+      show: (render, onClose) => api.ui.dialog.replace(render, onClose),
+      clear: () => api.ui.dialog.clear(),
+      toastError: (message) => api.ui.toast({ message, variant: "error", duration: 6_000 }),
+    },
+    async () => {
+      const auth = await ensureFreshStoredAuth("v1")
+      return parseUsagePayload(await fetchUsage(auth.access))
+    },
+  )
   api.command.register(() => [
     {
-      title: "Kimi usage",
-      value: "kimi.usage",
-      description: "Show Kimi Code subscription usage",
+      title: COMMAND.title,
+      value: COMMAND.id,
+      description: COMMAND.description,
       category: "Kimi",
-      slash: {
-        name: "kimi:usage",
-      },
-      onSelect: async () => {
-        const requestId = ++usageRequestId
-        let dismissed = false
-        let replacing = false
-        const isCurrent = () => usageRequestId === requestId && !dismissed
-        const markDismissed = () => {
-          if (!replacing) dismissed = true
-        }
-
-        api.ui.dialog.replace(() => <UsageDialog api={api} loading />, markDismissed)
-        try {
-          const auth = await ensureFreshStoredAuth()
-          const payload = await fetchUsage(auth.access)
-          const rows = parseUsagePayload(payload)
-          if (!isCurrent()) return
-          replacing = true
-          try {
-            api.ui.dialog.replace(() => <UsageDialog api={api} rows={rows} />, markDismissed)
-          } finally {
-            replacing = false
-          }
-        } catch (error) {
-          if (!isCurrent()) return
-          api.ui.dialog.clear()
-          api.ui.toast({
-            message: error instanceof Error ? error.message : "Failed to fetch Kimi usage.",
-            variant: "error",
-            duration: 6_000,
-          })
-        }
-      },
+      slash: COMMAND.slash,
+      onSelect: command.run,
     },
   ])
 }
 
-export default {
+const usageTui = Plugin.define({
   id: "opencode-kimi-full-usage",
+  setup(context) {
+    const rpc = context.client.rpc(UsageRpc)
+    const command = usageCommand(
+      {
+        palette: () => {
+          const { text } = context.theme.surface("dialog")
+          return {
+            text: text.base,
+            textMuted: text.muted,
+            error: text.feedback.error.base,
+            warning: text.feedback.warning.base,
+            primary: text.action.primary.base,
+          }
+        },
+        show: (render, onClose) => context.ui.dialog.show(render, onClose),
+        clear: () => context.ui.dialog.clear(),
+        toastError: (message) => context.ui.toast.show({ message, variant: "error", duration: 6_000 }),
+      },
+      async (signal) => decodeUsageRows(await rpc.usage({}, { location: context.location, signal })),
+    )
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [{ ...COMMAND, group: "Kimi", palette: true, run: command.run }],
+    }))
+    return command.dispose
+  },
+})
+
+export default {
+  ...usageTui,
   tui,
-} satisfies TuiPluginModule
+} satisfies Plugin.Definition & TuiPluginModule
